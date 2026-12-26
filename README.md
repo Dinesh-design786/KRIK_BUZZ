@@ -1,14 +1,76 @@
 # Krikbuzz Live
 
+Follow a simulated India vs Australia T20 match from your phone. Watch the score without signing in, then join the chat, predict the next over or ask who leads the batting.
+
+[Workflow](#match-workflow) · [Architecture](#architecture-diagram) · [Data model](#data-model) · [Trade-offs](#engineering-trade-offs) · [API](#api-contract) · [Verification](#verification)
+
 ## Setup and test logins
 
 1. Install Node 26 and run `npm ci` from the repository root.
 2. Copy [.env.example](.env.example) to `.env` with `Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` on Unix. The defaults work without a model key.
 3. Run `npm start`. Visit http://localhost:3000 in a fresh browser window. The score should change within a few seconds.
 4. For a local test login, run `node --env-file-if-exists=.env test-login.js` in another terminal. It creates a random fan, verifies login and prints credentials once. The account persists in the local database. For a hosted demo, use **Sign in → Create account** with a unique email and password. No email delivery is required.
-5. To test admin access locally, create a second test fan and promote that email using the command below. Never publish an admin password.
+5. To test admin access locally, create a second test fan. Replace the example email in `node --env-file-if-exists=.env admin.js fan@example.com` with that fan’s email. Never publish an admin password.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the diagram, schema, replay guarantees and scaling trade-offs.
+Signup requires a name, email and password of at least eight characters. The server assigns the fan role regardless of the request body. Sign out clears the browser’s copy of the token. The token remains valid until expiry.
+
+## Match workflow
+
+1. **Open the match.** A new database starts with 45 simulated deliveries. The client connects to `/ws?matchId=demo&since=0` on its first visit and displays the latest score, batting figures and commentary.
+2. **Predict the next over.** A signed-in fan picks `0-5`, `6-10` or `11+`. The first delivery of the predicted over locks it, even if that delivery is a wide.
+3. **Score each delivery.** Every 2.5 seconds the simulator calculates the next score. SQLite saves the ball and any points due in one transaction. An exact bucket earns 10 points, an adjacent bucket earns 3 and the remaining bucket earns 0.
+4. **Update every viewer.** After commit, the hub broadcasts the ball and, when applicable, the updated standings. A validated AI commentary line can replace the initial template later without changing the score.
+5. **Chat or ask.** The server allows five chat attempts per fan per ten seconds. It stores and broadcasts accepted messages. For questions such as “Who is the top scorer?”, the server selects the highest batting total from the current innings snapshot.
+6. **Reconnect after a network loss.** If the last saved sequence was 42 and the server has reached 45, the client sends `since=42`. The hub queues 43, 44 and 45 in order before the next live delivery. The browser reconnects if it sees a gap.
+
+## Architecture diagram
+
+One Node.js process runs the HTTP API, simulator and WebSocket hub. Only the browser and the optional model provider sit outside the application host.
+
+```mermaid
+flowchart TB
+    Fan[Mobile or desktop browser]
+    Fan -->|HTTP requests| API
+    Fan -->|Last saved sequence| Hub
+    Hub -->|Replay and live events| Fan
+    subgraph Host[Application host]
+        API[Node.js API] <-->|Accounts, picks and chat| DB[(SQLite in WAL mode)]
+        Sim[Ball simulator] --> Score[Score delivery and settle picks]
+        Score -->|Atomic write| DB
+        Score -->|After commit| Hub[WebSocket hub]
+        DB -->|Ordered replay| Hub
+        API -->|Accepted chat| Hub
+        Guard[Validate commentary] --> DB
+        Guard --> Hub
+    end
+    Score -->|Background request| AI[Optional LLM provider]
+    AI -->|Candidate line| Guard
+    API <-->|Moderation and question classification| AI
+```
+
+## Data model
+
+| SQLite table | Identity and fields | How the app uses it |
+| --- | --- | --- |
+| `users` | Primary key `id`, unique `email`, `name`, `salt`, `hash`, `role` | Stores salted scrypt password hashes and server-assigned roles. |
+| `sessions` | Primary key `hash`, `uid`, `expires` | Maps a bearer-token digest to a user for seven days. |
+| `balls` | Integer primary key `seq`, JSON `data` | Stores the delivery, cumulative score, batting figures and commentary. The latest row restores the simulator after restart. |
+| `picks` | Composite primary key `(uid, innings, over)`, `bucket`, `points` | Enforces one prediction per fan per over. Unsettled points are NULL. The leaderboard sums settled points by user. |
+| `chat` | SQLite `rowid`, `uid`, `name`, `text`, `time` | Stores accepted messages. The client loads the latest 50. |
+
+The application links each `uid` to `users.id`. SQLite does not enforce these relationships with foreign keys. The single match ID `demo` is implicit. Sequences and innings IDs continue across fixtures, so leaderboard totals also span fixtures.
+
+## Engineering trade-offs
+
+| Decision | Benefit | Cost or limitation |
+| --- | --- | --- |
+| One simulator and one event loop | Replay and live delivery share a clear order. | Long replays and synchronous database work can delay other viewers. A second independent simulator would create conflicting deliveries. |
+| Full score snapshot per delivery | Fast recovery and grounded answers without rebuilding the innings. | Repeated batting data increases storage and first-load traffic. |
+| Server-rendered answers from a fixed set of intents | Every displayed statistic comes from recorded play. | Unsupported questions receive a refusal. Classification can still choose the wrong intent. |
+| Background commentary and synchronous moderation | Scoring continues while the provider responds. Chat is checked before publication. | Commentary may arrive later. Configured moderation outages temporarily block chat. |
+| Browser cache for offline reading | Fans can reopen the last saved scorecard without network access. | Offline scores may be stale. Predictions and chat require a connection. |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for crash recovery, trust boundaries and the proposed multi-instance design.
 
 ## Feature status
 
@@ -50,10 +112,6 @@ Use `demo` for `:id` and `<id>`. Protected calls use `Authorization: Bearer <tok
 
 No hosted model calls were verified during local testing. Do not commit keys, generated logins, session tokens or database files.
 
-Use Node 26. Run `npm ci`, then `npm start`. Open http://localhost:3000. The demo creates 45 historical deliveries and adds a ball every 2.5 seconds. Set PORT and DB to override the port and SQLite path. Use one process and a persistent disk. Serve through HTTPS with WebSocket upgrades for remote use.
-
-Watch anonymously. Sign up with a name, email and password of at least eight characters to chat, ask and predict. To promote an existing user from the server console run `node --env-file-if-exists=.env admin.js fan@example.com`. Signup ignores role fields. Passwords use salted scrypt. Only hashes of the random seven-day bearer tokens are stored on the server. Sign out clears local credentials. Tokens remain valid until expiry.
-
 ## AI configuration
 
 Create an untracked .env file with AI_KEY. Optional AI_URL defaults to https://api.openai.com/v1/chat/completions and AI_MODEL defaults to gpt-4o-mini. Use a compatible chat completions provider. It receives ball facts, questions and chat text. Budget for a commentary request every 2.5 seconds and one request per question or chat message that passes local filters.
@@ -75,5 +133,7 @@ With Chrome installed, run `node check-link.js` against the running local server
 Run `npm test` for scoring, auth, role checks, prediction restrictions, chat, grounded answers and a 50-client replay and delivery check. Run `node browser-check.js` with Chrome installed for a browser smoke test. Both run isolated in-memory servers without paid calls.
 
 ## Deployment limits
+
+Set `PORT` and `DB` to override the port and SQLite file path. Use one process with a persistent disk and serve over HTTPS with WebSocket upgrades enabled.
 
 At 100,000 viewers, socket memory, outbound bandwidth and synchronous fan-out are likely bottlenecks. New clients starting at zero also replay the entire history. Measure send queues, event loop lag and tail latency. Bootstrap from a recent snapshot, page older history, and move fan-out to several gateways with bounded queues. Use a single simulator leader, shared transactional storage and Redis pub/sub with sequence gap recovery. Buffer live events during replay and deduplicate at the cursor. Move rate limits to shared storage, add authentication throttling, token revocation and monitoring before public deployment.
