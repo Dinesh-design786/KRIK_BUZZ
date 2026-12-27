@@ -1,21 +1,26 @@
 {
-  "name": "ai-india-hack",
+  "name": "krikbuzz-live",
   "version": "1.0.0",
-  "description": "",
-  "main": "server.js",
+  "description": "Krikbuzz Live - Real-time cricket match centre with AI commentary, grounded Q&A, predictions, and moderated fan chat",
+  "main": "src/server.js",
   "scripts": {
-    "start": "node --env-file-if-exists=.env server.js",
-    "test": "node --test test.js"
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test tests/unit/*.test.js tests/contract/*.test.js",
+    "test:unit": "node --test tests/unit/*.test.js",
+    "test:contract": "node --test tests/contract/*.test.js",
+    "test:load": "node --test tests/load/*.test.js",
+    "test:all": "node --test tests/unit/*.test.js tests/contract/*.test.js tests/load/*.test.js"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "dependencies": {
-    "ws": "^8.23.4"
-  },
-  "devDependencies": {
-    "playwright-core": "^1.66.1",
-    "prettier": "^3.10.3"
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "ws": "^8.18.0"
   }
 }
